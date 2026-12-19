@@ -104,6 +104,7 @@ const OWNER_EMAIL  = "phantom@vault.local";      // your login email: only this 
   <div class="bar">
     <input id="q" type="search" placeholder="Search everything…  (press / to focus)" autocomplete="off">
     <button class="primary" id="bulkbtn">Bulk search</button>
+    <button id="junkbtn">Junk</button>
     <button class="wo" id="add">Add entry</button>
     <button class="wo" id="import">Import files</button>
     <button class="wo" id="export">Export</button>
@@ -153,7 +154,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 const EMAIL_RE = /[A-Z0-9._%+\-']+@[A-Z0-9.\-]+\.[A-Z]{2,}/i;
 
 let sb = null, user = null, canWrite = true;
-let items = [], editingId = null, activeTag = null, bulk = null;
+let items = [], editingId = null, activeTag = null, bulk = null, lastImport = null, showJunk = false;
+const isJunk = i => i.tags.includes("junk");
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -213,6 +215,15 @@ async function dbUpdate(it){
   const { error } = await sb.from("entries").update({ title:it.title, body:it.body, tags:it.tags, secret:it.secret, quick:it.quick, updated:it.updated }).eq("id", it.id);
   if(error) throw error;
 }
+async function dbDeleteMany(ids){
+  for(let i = 0; i < ids.length; i += 200){
+    const chunk = ids.slice(i, i+200);
+    if(sb){ const { error } = await sb.from("entries").delete().in("id", chunk); if(error) throw error; }
+  }
+  const set = new Set(ids);
+  items = items.filter(x => !set.has(x.id));
+  if(!sb) saveLocal();
+}
 async function dbDelete(id){
   if(sb){ const { error } = await sb.from("entries").delete().eq("id", id); if(error) throw error; }
   items = items.filter(x => x.id !== id);
@@ -238,7 +249,9 @@ function textToEntries(text){
     const { parts, hasEmail } = parseLine(line);
     if(!parts.length) return;
     if(!hasEmail) noEmail++;
-    list.push({ title: parts[0], body: parts.slice(1).join(" | "), tags: [], secret: false, quick: true, updated: base + (n++) });
+    const junk = !line.startsWith("\u{1F4CE}") && (!hasEmail || parts.length < 2);
+    const body = hasEmail ? (parts[1] || "") : parts.slice(1).join(" | ");
+    list.push({ title: parts[0], body, tags: junk ? ["junk"] : [], secret: false, quick: true, updated: base + (n++) });
   });
   return { list, noEmail };
 }
@@ -253,7 +266,7 @@ async function addEntries(list){
     out.push({ id: uid(), title: e.title, body: e.body || "", tags: e.tags || [], secret: !!e.secret, quick: !!e.quick, updated: e.updated || Date.now() });
   }
   if(out.length) await dbInsert(out);
-  return { added: out.length, dupes };
+  return { added: out.length, dupes, ids: out.map(o => o.id) };
 }
 
 /* ---------------- file import ---------------- */
@@ -306,6 +319,7 @@ async function handleFiles(files){
   try{
     const { list, noEmail } = textToEntries(text);
     const r = await addEntries([...direct, ...list]);
+    lastImport = r.ids.length ? r.ids : null; bulk = null; $("q").value = ""; activeTag = null;
     say("Added " + r.added + ", skipped " + r.dupes + " duplicates." + (noEmail ? " " + noEmail + " lines had no email and were added as-is." : ""));
   }catch(err){ say("Import failed: " + (err.message || err), true); await loadItems(); }
   render();
@@ -322,10 +336,13 @@ function render(){
   const terms = bulk ? bulk : $("q").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hayOf = i => (i.title + " " + i.tags.join(" ") + " " + i.body).toLowerCase();
 
-  const all = [...new Set(items.flatMap(i => i.tags))].sort();
+  const all = [...new Set(items.flatMap(i => i.tags))].filter(t => t !== "junk").sort();
+  const nJunk = items.filter(isJunk).length;
+  $("junkbtn").textContent = showJunk ? "Back to main" : "Junk (" + nJunk + ")";
   $("tags").innerHTML = all.map(t => `<span class="chip ${t===activeTag?'on':''}" data-tag="${esc(t)}">${esc(t)}</span>`).join("");
 
   let res = items.filter(i => {
+    if(isJunk(i) !== showJunk) return false;
     if(activeTag && !i.tags.includes(activeTag)) return false;
     const hay = hayOf(i);
     return bulk ? terms.some(t => hay.includes(t)) : terms.every(t => hay.includes(t));
@@ -333,7 +350,7 @@ function render(){
   if(bulk){
     const rank = i => { const h = hayOf(i); return bulk.findIndex(t => h.includes(t)); };
     res.sort((a,b) => rank(a) - rank(b));
-    const nf = bulk.filter(t => !items.some(i => hayOf(i).includes(t)));
+    const nf = bulk.filter(t => !items.some(i => isJunk(i) === showJunk && hayOf(i).includes(t)));
     const bar = $("bulkbar");
     bar.hidden = false;
     bar.innerHTML = `<b>Bulk search:</b> ${bulk.length} items, ${bulk.length - nf.length} found, ${nf.length} not found`
@@ -347,6 +364,27 @@ function render(){
     res.sort((a,b) => b.updated - a.updated);
   }
 
+  if(!bulk && !terms.length && !activeTag){
+    if(!lastImport){
+      $("count").textContent = (showJunk ? nJunk + " junk" : (items.length - nJunk) + " entries");
+      $("list").innerHTML = `<li class="empty">${showJunk ? "Search junk entries." : "Search to see results."}</li>`;
+      return;
+    }
+    const set = new Set(lastImport);
+    res = items.filter(i => set.has(i.id));
+    const bar = $("bulkbar");
+    bar.hidden = false;
+    const jn = res.filter(isJunk).length;
+    bar.innerHTML = `<b>Last import:</b> ${res.length - jn} good, ${jn} junk (no email or no value, see Junk). Check they look right.`
+      + `<div class="btns"><button id="uundo">Undo import</button><button id="ukeep">Looks good</button></div>`;
+    $("uundo").onclick = async () => {
+      $("uundo").disabled = true; $("uundo").textContent = "Undoing…";
+      try{ await dbDeleteMany(lastImport); lastImport = null; say("Import undone."); }
+      catch(err){ say("Undo failed: " + (err.message || err), true); await loadItems(); }
+      render();
+    };
+    $("ukeep").onclick = () => { lastImport = null; render(); };
+  }
   $("count").textContent = res.length + " of " + items.length;
   if(!res.length){
     $("list").innerHTML = `<li class="empty">${items.length ? "No entries match." : (canWrite ? "Nothing here yet. Import a file or paste lines above." : "Nothing here yet.")}</li>`;
@@ -397,6 +435,7 @@ $("form").addEventListener("submit", async () => {
   };
   if(!data.title) return;
   try{
+    if(data.title.includes("@") && data.body.trim()) data.tags = data.tags.filter(t => t !== "junk");
     if(editingId){ const it = items.find(x => x.id === editingId); Object.assign(it, data); await dbUpdate(it); }
     else await dbInsert([{ id: uid(), quick: false, ...data }]);
   }catch(err){ say("Save failed: " + (err.message || err), true); await loadItems(); }
@@ -440,6 +479,7 @@ async function quickAdd(text){
   try{
     const { list, noEmail } = textToEntries(text);
     const r = await addEntries(list);
+    lastImport = r.ids.length ? r.ids : null; bulk = null; $("q").value = ""; activeTag = null;
     say("Added " + r.added + (r.dupes ? ", skipped " + r.dupes + " duplicates" : "") + (noEmail ? ". " + noEmail + " had no email." : "."));
   }catch(err){ say("Add failed: " + (err.message || err), true); await loadItems(); }
   render();
@@ -452,6 +492,7 @@ $("quick").addEventListener("paste", e => {
   if(/\r?\n/.test(t.trim())){ e.preventDefault(); quickAdd(t); }
 });
 
+$("junkbtn").onclick = () => { showJunk = !showJunk; bulk = null; render(); };
 $("bulkbtn").onclick = () => { $("bdlg").showModal(); $("b-text").focus(); };
 $("bcancel").onclick = () => $("bdlg").close();
 $("bform").addEventListener("submit", () => {
